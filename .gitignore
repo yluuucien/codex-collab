@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
 *$py.class
+node_modules/
+mcp-server/build/
 .DS_Store
 Thumbs.db
 .sessions.jsonl

@@ -1,8 +1,8 @@
 {
   "name": "codex-collab",
   "displayName": "Codex Collab",
-  "version": "1.2.1",
-  "description": "Multi-model collaboration between Antigravity (automatically following your selected UI model such as Neon or Carbon) and local OpenAI Codex CLI (Astra/Sol) across full-stack development and scientific research, with lean headless mode, anti-defensive guardrails, and token stats.",
+  "version": "2.0.0",
+  "description": "Multi-model collaboration between Antigravity (following your selected UI model) and local OpenAI Codex (Astra/Sol) via native app-server MCP + live Codex Collab UI panel (real-time command timeline, file diffs, 5h/7d quota gauge, mid-turn steering, instant interrupt, and host relay).",
   "author": {
     "name": "yluuucien",
     "url": "https://github.com/yluuucien"
@@ -11,8 +11,8 @@
   "repository": "https://github.com/yluuucien/codex-collab",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "先落盘前后端 API 契约，你写前端、后台派 Sol 并行实现后端并验收联调",
-    "请 Astra 以顶会 Reviewer 2 视角严审这份方法论与公式推导，只报 P0/P1 硬伤",
-    "用 Codex review 扫一下当前 Git 改动，再看看最近 Codex 的 token 消耗统计"
+    "打开 Codex Collab，并派 Astra (high) 审计当前架构与公式推导",
+    "先落盘前后端 API 契约，你写前端、后台派 Sol 并行实现后端并在侧栏实时监控",
+    "中途给正在运行的 Codex 线程发送纠偏指令，或用 Codex review 扫一下当前 Git 改动"
   ]
 }

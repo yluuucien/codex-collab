@@ -3,7 +3,7 @@
 Antigravity Orchestrator -> OpenAI Codex CLI wrapper (Windows / macOS / Linux).
 
 Features:
-- Dynamically locates OpenAI Codex CLI (CODEX_CLI_PATH, PATH, or WindowsApps latest version).
+- Locates and probes native Codex CLI candidates from overrides, PATH, npm, and Windows Store.
 - Injects Codex's sibling directory into child PATH (for bundled `rg.exe` on Windows) and sets PYTHONUTF8=1.
 - Uses file-backed stdin/stdout/stderr (zero OS pipes) + process-tree kill on timeout,
   preventing inherited-handle pipe deadlocks when Codex spawns child/sandbox processes.
@@ -22,15 +22,19 @@ Features:
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import os
+import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -73,6 +77,9 @@ STATE_DIR = Path.home() / ".gemini" / "state" / "codex-collab"
 SESSIONS_LOG = STATE_DIR / "sessions.jsonl"
 DIAG_LOG_DIR = STATE_DIR / "logs"
 MAX_DIAG_LOGS = 20
+CREATE_SUSPENDED = 0x00000004
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 
 
 def _parse_version_tuple(path_str: str) -> tuple[int, ...]:
@@ -88,36 +95,91 @@ def _parse_version_tuple(path_str: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def find_codex_exe() -> str:
-    env_path = os.environ.get("CODEX_CLI_PATH")
-    if env_path and Path(env_path).is_file():
-        return env_path
-
-    which_path = shutil.which("codex")
-    if which_path:
-        return which_path
-
-    if os.name == "nt":
-        candidates = glob.glob(
-            r"C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe"
+def _windows_store_candidates() -> list[str]:
+    installs = []
+    try:
+        query = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending).InstallLocation"],
+            capture_output=True, text=True, timeout=6,
         )
-        if candidates:
-            candidates.sort(key=_parse_version_tuple, reverse=True)
-            for cand in candidates:
-                if Path(cand).is_file():
-                    return cand
+    except (subprocess.TimeoutExpired, FileNotFoundError, PermissionError):
+        query = None
+    if query is not None and query.returncode == 0:
+        installs.extend(line.strip() for line in query.stdout.splitlines() if line.strip())
+    try:
+        entries = list(Path(r"C:\Program Files\WindowsApps").iterdir())
+    except (FileNotFoundError, PermissionError, NotADirectoryError):
+        entries = []
+    installs.extend(str(entry) for entry in entries if entry.name.lower().startswith("openai.codex_"))
+    return [os.path.join(root, "app", "resources", "codex.exe")
+            for root in sorted(installs, key=_parse_version_tuple, reverse=True)]
 
-    config_toml = Path.home() / ".codex" / "config.toml"
-    if config_toml.is_file():
-        text = config_toml.read_text(encoding="utf-8", errors="ignore")
-        m = re.search(r"CODEX_CLI_PATH\s*=\s*['\"]([^'\"]+codex(?:\.exe)?)['\"]", text)
-        if m and Path(m.group(1)).is_file():
-            return m.group(1)
 
-    raise FileNotFoundError(
-        "Could not locate codex CLI. Ensure OpenAI Codex Desktop or Codex CLI is installed "
-        "and on PATH, or set CODEX_CLI_PATH."
-    )
+def find_codex_candidates() -> Iterator[str]:
+    windows = os.name == "nt"
+    directories = [entry.strip('"') for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
+    name = "codex.exe" if windows else "codex"
+    entries = [os.environ.get("CODEX_EXE"), os.environ.get("CODEX_CLI_PATH"),
+               *(os.path.join(directory, name) for directory in directories)]
+    if windows:
+        arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+        target = ("aarch64" if arch == "arm64" else "x86_64") + "-pc-windows-msvc"
+        appdata = os.environ.get("APPDATA")
+        prefixes = [os.environ.get("npm_config_prefix"), os.path.join(appdata, "npm") if appdata else None,
+                    *directories]
+        entries.extend(os.path.join(prefix, "node_modules", "@openai", package, "vendor", target, layout, name)
+                       for prefix in prefixes if prefix for package in (f"codex-win32-{arch}", "codex")
+                       for layout in ("bin", "codex"))
+        entries.extend(_windows_store_candidates())
+
+    config = Path.home() / ".codex" / "config.toml"
+    try:
+        text = config.read_text(encoding="utf-8")
+    except (FileNotFoundError, PermissionError, NotADirectoryError):
+        text = ""
+    match = re.search(r"""CODEX_CLI_PATH\s*=\s*['"]([^'"]+codex(?:\.exe)?)['"]""", text, re.IGNORECASE)
+    if match:
+        entries.append(match.group(1))
+
+    seen = set()
+    for entry in entries:
+        if not entry:
+            continue
+        candidate = os.path.abspath(entry)
+        key = os.path.normcase(candidate)
+        if key in seen or (windows and Path(candidate).suffix.lower() != ".exe"):
+            continue
+        seen.add(key)
+        try:
+            if Path(candidate).is_file() and (windows or os.access(candidate, os.X_OK)):
+                yield candidate
+        except PermissionError:
+            continue
+
+
+def probe_codex() -> tuple[str, str]:
+    failures = []
+    for candidate in find_codex_candidates():
+        try:
+            with tempfile.TemporaryFile() as output:
+                result = subprocess.run([candidate, "--version"], env=build_child_env(candidate),
+                                        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                        timeout=5)
+                output.seek(0)
+                version = output.read(8192).decode("utf-8", errors="replace").strip()
+        except (OSError, subprocess.TimeoutExpired) as error:
+            failures.append(f"{candidate}: {error}")
+            continue
+        if result.returncode == 0 and re.search(r"(?im)^codex(?:-cli)?\s+\d", version):
+            return candidate, version
+        failures.append(f"{candidate}: exit {result.returncode}: {version or '(no version output)'}")
+    detail = "\n".join(failures) if failures else "Install Codex or set CODEX_EXE or CODEX_CLI_PATH."
+    raise FileNotFoundError(f"Could not locate a usable Codex CLI.\n{detail}")
+
+
+def find_codex_exe() -> str:
+    return probe_codex()[0]
 
 
 def validate_cwd(raw_cd: str | None) -> str:
@@ -147,19 +209,201 @@ def _append_lean_flags(cmd: list[str], lean_mode: bool) -> None:
         cmd.extend(["-c", 'windows.sandbox="unelevated"'])
 
 
-def _kill_process_tree(pid: int) -> None:
-    if os.name == "nt":
+class _WindowsJob:
+    """Own the child tree even if its original PID exits before taskkill runs."""
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        class BasicLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+            )]
+
+        class ExtendedLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimitInformation),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.nt = ctypes.WinDLL("ntdll")
+        self.kernel.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        self.kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        self.kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        self.kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        self.kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        self.nt.NtResumeProcess.restype = wintypes.LONG
+        self.win_error = ctypes.WinError
+        self.handle = self.kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise self.win_error()
+        limits = ExtendedLimitInformation()
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not self.kernel.SetInformationJobObject(
+            self.handle, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            error = self.win_error()
+            self.close()
+            raise error
+        self.assigned = False
+
+    def start(self, proc: subprocess.Popen) -> None:
+        if not self.kernel.AssignProcessToJobObject(self.handle, int(proc._handle)):
+            raise self.win_error()
+        self.assigned = True
+        # Popen closes the primary thread handle, so resume using the process handle.
+        status = self.nt.NtResumeProcess(int(proc._handle))
+        if status != 0:
+            raise OSError(f"NtResumeProcess failed (NTSTATUS 0x{status & 0xFFFFFFFF:08X})")
+
+    def terminate(self) -> None:
+        if not self.kernel.TerminateJobObject(self.handle, 124):
+            raise self.win_error()
+
+    def close(self) -> None:
+        self.kernel.CloseHandle(self.handle)
+
+
+def _collect_posix_descendants(root_pid: int) -> set[int]:
+    """Collect descendant PIDs across all process groups on POSIX (Linux /proc or ps fallback)."""
+    children: dict[int, list[int]] = defaultdict(list)
+    proc_dir = Path("/proc")
+    if proc_dir.is_dir():
+        for entry in proc_dir.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat.rfind(")")
+                if rparen < 0:
+                    continue
+                parts = stat[rparen + 2 :].split()
+                if len(parts) >= 2:
+                    children[int(parts[1])].append(int(entry.name))
+            except (OSError, ValueError):
+                continue
+    else:
         try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
+            ps = subprocess.run(
+                ["ps", "-eo", "pid=,ppid="],
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=3,
             )
-            return
+            if ps.returncode == 0:
+                for line in ps.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        children[int(parts[1])].append(int(parts[0]))
         except (OSError, subprocess.SubprocessError):
             pass
+
+    found: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        current = stack.pop()
+        for child in children.get(current, ()):
+            if child != root_pid and child not in found:
+                found.add(child)
+                stack.append(child)
+    return found
+
+
+def _kill_process_tree(proc: subprocess.Popen, job: _WindowsJob | None) -> str:
+    if job is not None:
+        diagnosis = ""
+        try:
+            killed = subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if killed.returncode != 0:
+                diagnosis = f"taskkill exited {killed.returncode}: {(killed.stderr or killed.stdout).strip()}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            diagnosis = f"taskkill failed: {exc}"
+        job.terminate()
+        return f"{diagnosis}\nWindows Job Object terminated the process tree.\n" if diagnosis else ""
+
+    descendants = _collect_posix_descendants(proc.pid)
+    try:
+        group = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        group = proc.pid  # start_new_session makes the child's PID its process group ID.
+
+    group_alive = True
+    try:
+        os.killpg(group, signal.SIGTERM)
+    except ProcessLookupError:
+        group_alive = False
+    for pid in descendants:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    if not group_alive and not descendants:
+        return ""
+    try:
+        time.sleep(0.5)
+    finally:
+        # Refresh descendants in case a child spawned a process right before SIGTERM
+        descendants |= _collect_posix_descendants(proc.pid)
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # The group already exited after SIGTERM.
+        for pid in descendants:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    return ""
+
+
+@contextmanager
+def codex_io_directory() -> Iterator[Path]:
+    directory = tempfile.TemporaryDirectory(prefix="codex_io_")
+    try:
+        yield Path(directory.name)
+    finally:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                directory.cleanup()
+                break
+            except PermissionError as exc:
+                # Job termination is asynchronous and inherited IO handles may still be closing.
+                if getattr(exc, "winerror", None) != 32 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
 
 
 def run_codex_subprocess(
@@ -173,8 +417,7 @@ def run_codex_subprocess(
     Execute Codex using temporary files for stdin/stdout/stderr (no OS pipes).
     Returns: (returncode, stdout_text, stderr_text, timed_out).
     """
-    with tempfile.TemporaryDirectory(prefix="codex_io_") as tmpdir:
-        tmp = Path(tmpdir)
+    with codex_io_directory() as tmp:
         stdout_path = tmp / "stdout.txt"
         stderr_path = tmp / "stderr.txt"
         stdin_path = tmp / "stdin.txt"
@@ -189,8 +432,13 @@ def run_codex_subprocess(
         stderr_fh = stderr_path.open("wb")
 
         timed_out = False
-        returncode = -1
+        returncode = None
+        cleanup_diagnosis = ""
+        job = None
+        proc = None
         try:
+            is_windows = os.name == "nt"
+            job = _WindowsJob() if is_windows else None
             proc = subprocess.Popen(
                 cmd,
                 stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
@@ -198,29 +446,43 @@ def run_codex_subprocess(
                 stderr=stderr_fh,
                 cwd=cwd,
                 env=env,
+                start_new_session=not is_windows,
+                creationflags=CREATE_SUSPENDED if is_windows else 0,
             )
+            if job is not None:
+                job.start(proc)
             try:
                 returncode = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 returncode = 124
-                _kill_process_tree(proc.pid)
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
         finally:
-            if stdin_fh is not None:
-                stdin_fh.close()
-            stdout_fh.close()
-            stderr_fh.close()
+            try:
+                if proc is not None and (timed_out or returncode is None):
+                    try:
+                        if job is not None and not job.assigned:
+                            proc.kill()  # The suspended root was never added to the job.
+                        else:
+                            cleanup_diagnosis = _kill_process_tree(proc, job)
+                    finally:
+                        if job is not None:
+                            job.close()
+                            job = None
+                        proc.wait(timeout=5)
+            finally:
+                try:
+                    if job is not None:
+                        job.close()
+                finally:
+                    if stdin_fh is not None:
+                        stdin_fh.close()
+                    stdout_fh.close()
+                    stderr_fh.close()
 
         stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.is_file() else ""
-        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
+        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+        if cleanup_diagnosis:
+            stderr_text = f"{stderr_text.rstrip()}\n{cleanup_diagnosis}".lstrip("\n")
         return returncode, stdout_text, stderr_text, timed_out
 
 
@@ -268,26 +530,30 @@ def get_git_status_short(cwd: str) -> list[str] | None:
 
 
 def _prune_diag_logs() -> None:
-    try:
-        logs = sorted(
-            DIAG_LOG_DIR.glob("*.log"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for old in logs[MAX_DIAG_LOGS:]:
+    logs = []
+    for log in DIAG_LOG_DIR.glob("*.log"):
+        try:
+            logs.append((log.stat().st_mtime_ns, log))
+        except FileNotFoundError:
+            continue  # Another runner already pruned this file.
+    for _, old in sorted(logs, reverse=True)[MAX_DIAG_LOGS:]:
+        try:
             old.unlink(missing_ok=True)
-    except OSError:
-        pass
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 32:
+                raise
+            # The writer prunes after it closes its log.
 
 
 def save_diag_log(prefix: str, stdout: str, stderr: str) -> str:
     DIAG_LOG_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    log_path = DIAG_LOG_DIR / f"{prefix}_{stamp}.log"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     content = f"=== STDOUT ===\n{stdout}\n\n=== STDERR ===\n{stderr}\n"
-    log_path.write_text(content, encoding="utf-8", errors="replace")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", errors="replace", delete=False,
+                                     dir=DIAG_LOG_DIR, prefix=f"{prefix}_{stamp}_", suffix=".log") as log:
+        log.write(content)
     _prune_diag_logs()
-    return str(log_path)
+    return log.name
 
 
 def record_session(
@@ -358,7 +624,7 @@ def parse_jsonl_events(stdout_text: str) -> dict[str, Any]:
                 text = item.get("text")
                 if text:
                     messages.append(text)
-            elif itype == "file_change":
+            elif itype == "file_change" and item.get("status") == "completed":
                 for ch in item.get("changes") or []:
                     p = ch.get("path")
                     if p and p not in touched_files:
@@ -390,12 +656,11 @@ def parse_jsonl_events(stdout_text: str) -> dict[str, Any]:
 
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
-    exe = find_codex_exe()
+    exe, version = probe_codex()
     env = build_child_env(exe)
     rg_path = shutil.which("rg", path=env.get("PATH"))
-    rc, out, err, _ = run_codex_subprocess([exe, "--version"], os.getcwd(), env, timeout=15)
     print(f"codex_exe: {exe}")
-    print(f"version:   {out.strip() or err.strip()}")
+    print(f"version:   {version}")
     print(f"rg_exe:    {rg_path or '(not found)'}")
     print(f"state_dir: {STATE_DIR}")
     print("io_mode:   file-backed (zero OS pipe deadlock risk, BOM-safe)")
@@ -406,7 +671,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         print(
             f"  - {name:6s}: model={cfg['model']}, effort={cfg['effort']}, sandbox={cfg['sandbox']}"
         )
-    return rc
+    return 0
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -451,140 +716,153 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
+def read_ledger_records() -> Iterator[tuple[datetime, dict[str, Any]]]:
+    try:
+        ledger = SESSIONS_LOG.open(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return
+    with ledger:
+        for line in ledger:
+            try:
+                item = json.loads(line)
+                timestamp = datetime.fromisoformat(item["ts"].replace("Z", "+00:00"))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.replace(tzinfo=timezone.utc)
+            yield timestamp, item
+
+
+def _codex_rollout_model(session_id: str) -> str | None:
+    """Inspect Codex's own session rollout JSONL for the latest active model (handles Codex Desktop switches)."""
+    sessions_root = Path.home() / ".codex" / "sessions"
+    if not sessions_root.is_dir():
+        return None
+    matches = sorted(
+        sessions_root.rglob(f"*{session_id}*.jsonl"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for path in matches[:2]:
+        found: str | None = None
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"model"' not in line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    payload = ev.get("payload") if isinstance(ev, dict) else None
+                    if not isinstance(payload, dict):
+                        continue
+                    val = payload.get("model")
+                    if isinstance(val, str) and val.strip():
+                        found = val.strip()
+        except OSError:
+            continue
+        if found:
+            return found
+    return None
+
+
+def last_session_model(session_id: str | None) -> str:
+    if not session_id:
+        return "unknown"
+    rollout_model = _codex_rollout_model(session_id)
+    if rollout_model:
+        return rollout_model
+    latest = None
+    model = "unknown"
+    for timestamp, item in read_ledger_records():
+        value = item.get("model")
+        candidate = value.strip() if isinstance(value, str) else ""
+        if (item.get("session_id") == session_id and candidate not in ("", "(inherited)", "unknown") and
+                (latest is None or timestamp >= latest)):
+            latest, model = timestamp, candidate
+    return model
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
-    """
-    Summarize deduplicated token usage.
-    Codex `resume` reports cumulative thread totals in `turn.completed.usage`,
-    so we track per-session high-water marks to avoid double-counting resumed turns.
-    """
+    """Attribute increases above each session's cumulative high-water marks."""
     if not SESSIONS_LOG.is_file():
         print("No recorded sessions yet.")
         return 0
 
-    cutoff = None
-    if args.days and args.days > 0:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
-
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=args.days) if args.days > 0 else None
     cwd_filter = (args.cwd or "").strip().lower()
+    records = sorted(enumerate(read_ledger_records()), key=lambda entry: entry[1][0])
 
-    # Track per-session stats so cumulative `resume` totals are not double-counted
-    sessions: dict[str, dict[str, Any]] = {}
-    turn_counts = defaultdict(lambda: {"turns": 0, "timeouts": 0})
-    total_turns = 0
-    total_timeouts = 0
+    fields = {
+        "input": "input_tokens",
+        "cached": "cached_input_tokens",
+        "output": "output_tokens",
+        "reasoning": "reasoning_output_tokens",
+    }
 
-    for idx, line in enumerate(SESSIONS_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()):
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
+    def bucket() -> dict[str, Any]:
+        return {"sessions": set(), "turns": 0, "timeouts": 0, **dict.fromkeys(fields, 0)}
+
+    baselines: dict[str | int, dict[str, int]] = {}
+    grouped = defaultdict(bucket)
+    grand = bucket()
+    for index, (timestamp, item) in records:
+        session_id = item.get("session_id")
+        sid = session_id if session_id and session_id != "(none)" else index
+        usage = item.get("usage")
+        delta = dict.fromkeys(fields, 0)
+        if usage:
+            previous = baselines.setdefault(sid, {})
+            for key, field in fields.items():
+                value = usage.get(field)
+                if value is not None:
+                    current = int(value)
+                    baseline = previous.get(key, 0)
+                    if current > baseline:
+                        delta[key] = current - baseline
+                        previous[key] = current
+
+        if (cutoff is not None and timestamp < cutoff) or timestamp > now:
             continue
-        if cutoff and item.get("ts"):
-            try:
-                ts = datetime.fromisoformat(item["ts"])
-                if ts < cutoff:
-                    continue
-            except ValueError:
-                pass
         if cwd_filter and cwd_filter not in str(item.get("cwd", "")).lower():
             continue
-
-        sid = item.get("session_id") or f"(anon-{idx})"
-        if sid == "(none)":
-            sid = f"(anon-{idx})"
-
-        role = item.get("role", "unknown")
-        model = item.get("model", "unknown")
-        usage = item.get("usage") or {}
-        in_tok = int(usage.get("input_tokens") or 0)
-        cached_tok = int(usage.get("cached_input_tokens") or 0)
-        out_tok = int(usage.get("output_tokens") or 0)
-        reason_tok = int(usage.get("reasoning_output_tokens") or 0)
-
-        total_turns += 1
-        if item.get("timed_out"):
-            total_timeouts += 1
-
-        if sid not in sessions:
-            sessions[sid] = {
-                "role": role,
-                "model": model,
-                "turns": 0,
-                "timeouts": 0,
-                "input": 0,
-                "cached": 0,
-                "output": 0,
-                "reasoning": 0,
-            }
-
-        s = sessions[sid]
-        s["turns"] += 1
-        if item.get("timed_out"):
-            s["timeouts"] += 1
-        # Prefer concrete role/model over "(inherited)"
-        if s["role"] == "resume" and role != "resume":
-            s["role"] = role
-        if s["model"] in ("(inherited)", "unknown") and model not in ("(inherited)", "unknown"):
-            s["model"] = model
-
-        # High-water mark prevents overcounting cumulative usage across resumes
-        if in_tok >= s["input"]:
-            s["input"] = in_tok
-            s["cached"] = cached_tok
-        if out_tok >= s["output"]:
-            s["output"] = out_tok
-            s["reasoning"] = reason_tok
-
-        turn_counts[f"{role} / {model}"]["turns"] += 1
-        if item.get("timed_out"):
-            turn_counts[f"{role} / {model}"]["timeouts"] += 1
+        key = f"{item.get('role', 'unknown')} / {item.get('model', 'unknown')}"
+        for totals in (grouped[key], grand):
+            totals["sessions"].add(sid)
+            totals["turns"] += 1
+            totals["timeouts"] += bool(item.get("timed_out"))
+            for metric, increment in delta.items():
+                totals[metric] += increment
 
     window_label = f"last {args.days} days" if args.days else "all time"
     if cwd_filter:
         window_label += f", cwd~'{args.cwd}'"
-    print(f"=== CODEX USAGE STATS ({window_label}, deduplicated by session) ===")
-    if total_turns == 0:
+    print(f"=== CODEX USAGE STATS ({window_label}, usage deltas by session) ===")
+    if not grand["turns"]:
         print("No calls in selected window.")
         return 0
 
-    grouped = defaultdict(
-        lambda: {"sessions": 0, "turns": 0, "timeouts": 0, "input": 0, "cached": 0, "output": 0, "reasoning": 0}
-    )
-    grand = {"sessions": 0, "turns": 0, "timeouts": 0, "input": 0, "cached": 0, "output": 0, "reasoning": 0}
-
-    for s in sessions.values():
-        key = f"{s['role']} / {s['model']}"
-        for bucket in (grouped[key], grand):
-            bucket["sessions"] += 1
-            bucket["turns"] += s["turns"]
-            bucket["timeouts"] += s["timeouts"]
-            bucket["input"] += s["input"]
-            bucket["cached"] += s["cached"]
-            bucket["output"] += s["output"]
-            bucket["reasoning"] += s["reasoning"]
-
-    for key, b in sorted(grouped.items()):
-        uncached = max(0, b["input"] - b["cached"])
-        to_str = f", timeouts={b['timeouts']}" if b["timeouts"] else ""
-        print(
-            f"- {key:28s}: sessions={b['sessions']:2d} (turns={b['turns']:2d}{to_str}) | "
-            f"new_in={uncached:,} | cached_in={b['cached']:,} | "
-            f"out={b['output']:,} (reasoning={b['reasoning']:,})"
+    def describe(totals: dict[str, Any]) -> str:
+        uncached = max(0, totals["input"] - totals["cached"])
+        timeouts = f", timeouts={totals['timeouts']}" if totals["timeouts"] else ""
+        return (
+            f"sessions={len(totals['sessions'])} (turns={totals['turns']}{timeouts}) | "
+            f"new_in={uncached:,} | cached_in={totals['cached']:,} | "
+            f"out={totals['output']:,} (reasoning={totals['reasoning']:,})"
         )
 
-    grand_uncached = max(0, grand["input"] - grand["cached"])
-    to_grand = f", timeouts={grand['timeouts']}" if grand["timeouts"] else ""
-    print(
-        f"TOTAL: sessions={grand['sessions']} (turns={grand['turns']}{to_grand}) | "
-        f"new_in={grand_uncached:,} | cached_in={grand['cached']:,} | "
-        f"out={grand['output']:,} (reasoning={grand['reasoning']:,})"
-    )
+    for key, totals in sorted(grouped.items()):
+        print(f"- {key:28s}: {describe(totals)}")
+    print(f"TOTAL: {describe(grand)}")
     return 0
 
 
 def _emit_turn_output(
     *,
     role: str,
-    model: str,
+    model: str | None,
     effort: str,
     sandbox: str | None,
     service_tier: str,
@@ -609,6 +887,8 @@ def _emit_turn_output(
         final_msg = parsed["last_message"].strip()
 
     sid = parsed["session_id"] or fallback_session_id
+    if model is None:
+        model = last_session_model(sid)
     record_session(
         sid,
         role,
@@ -724,13 +1004,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.worktree:
         cmd.append("--worktree")
     if args.search:
-        cmd.append("--search")
+        cmd.extend(["-c", 'web_search="live"'])
     if args.ephemeral:
         cmd.append("--ephemeral")
     for img in args.image or []:
         cmd.extend(["-i", os.path.abspath(img)])
     for add_dir in args.add_dir or []:
-        cmd.extend(["--add-dir", os.path.abspath(add_dir)])
+        cmd.extend(["--add-dir", os.path.abspath(os.path.join(cwd, add_dir))])
     cmd.append("-")
 
     rc, stdout_text, stderr_text, timed_out = run_codex_subprocess(
@@ -789,7 +1069,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     )
     return _emit_turn_output(
         role="resume",
-        model=args.model or "(inherited)",
+        model=args.model,
         effort=args.effort or "(inherited)",
         sandbox=args.sandbox,
         service_tier=service_tier,
@@ -810,6 +1090,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     preset = PRESETS["review"]
     model = args.model or preset["model"]
     effort = args.effort or preset["effort"]
+    sandbox = preset["sandbox"]
     service_tier = "priority" if args.fast else "default"
     lean_mode = not args.with_user_config
     ephemeral = not args.persist
@@ -831,6 +1112,8 @@ def cmd_review(args: argparse.Namespace) -> int:
             f'model_reasoning_effort="{effort}"',
             "-c",
             f'service_tier="{service_tier}"',
+            "-c",
+            f'sandbox_mode="{sandbox}"',
             "--json",
             "-o",
             out_path,
@@ -881,7 +1164,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         role="review",
         model=model,
         effort=effort,
-        sandbox="read-only",
+        sandbox=sandbox,
         service_tier=service_tier,
         lean_mode=lean_mode,
         cwd=cwd,
